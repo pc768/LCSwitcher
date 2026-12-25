@@ -3541,6 +3541,7 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
 
 - (UIView *)resolveHitTestAtPoint:(CGPoint)point inWindow:(UIWindow *)window withEvent:(UIEvent *)event;
 - (void)setDrawerOpen:(BOOL)open animated:(BOOL)animated;
+- (void)forceCollapseDrawerNow;
 - (void)resetInactivityTimer;
 - (void)updateLayoutForCanvasSize:(CGSize)size;
 
@@ -3685,7 +3686,7 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         [weakSelf setDrawerOpen:NO animated:YES];
     };
     self.drawerView.onReturnHome = ^{
-        [weakSelf setDrawerOpen:NO animated:YES];
+        [weakSelf forceCollapseDrawerNow];
         [LCSwitcher presentTransitionAndReturnHomeWithCompletion:nil];
     };
     self.drawerView.onLongPressHome = ^{
@@ -4082,6 +4083,25 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
             weakSelf.beadView.transform = CGAffineTransformIdentity;
         } completion:nil];
     }
+}
+
+- (void)forceCollapseDrawerNow {
+    // Synchronous collapse: animated collapse gets interrupted when a
+    // guest covers the host / process switches, leaving the drawer
+    // expanded on return home (owner screenshot 2026-12-25).
+    _isDrawerOpen = NO;
+    [self.drawerView.layer removeAllAnimations];
+    [self.beadView.layer removeAllAnimations];
+    [self.dimmingMaskView.layer removeAllAnimations];
+    self.dimmingMaskView.alpha = 0.0;
+    self.drawerView.alpha = 0.0;
+    self.drawerView.transform = CGAffineTransformIdentity;
+    CGRect f = self.drawerView.frame;
+    f.origin.x = _isBeadPinnedRight ? (self.view.bounds.size.width + 24.0) : (-f.size.width - 24.0);
+    self.drawerView.frame = f;
+    self.beadView.alpha = 1.0;
+    self.beadView.transform = CGAffineTransformIdentity;
+    [self resetInactivityTimer];
 }
 
 - (void)refreshAppList {
@@ -4577,7 +4597,8 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         }
     }
 
-    [self setDrawerOpen:NO animated:YES];
+    if (gIsHostHomeMode) [self forceCollapseDrawerNow];
+    else [self setDrawerOpen:NO animated:YES];
     [LCSwitcher presentTransitionAndSwitchToApp:app completion:nil];
 }
 
@@ -5193,8 +5214,7 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
             [items addObject:[NSURLQueryItem queryItemWithName:@"container-folder-name" value:uuid]];
         url.queryItems = items;
         LCSwitcher *mgr = [self sharedManager];
-        if (mgr.overlayController.isDrawerOpen)
-            [mgr.overlayController setDrawerOpen:NO animated:NO];
+        [mgr.overlayController forceCollapseDrawerNow];
         if (utils && [utils respondsToSelector:launch] && url.URL)
             ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(utils, launch, url.URL);
         if (completion) completion(YES);
@@ -5373,8 +5393,7 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
     [self setupIfNeeded];
     if (gIsHostHomeMode && ![self isContainerGuestRunning]) {
         LCSwitcher *mgr = [self sharedManager];
-        if (mgr.overlayController.isDrawerOpen)
-            [mgr.overlayController setDrawerOpen:NO animated:YES];
+        [mgr.overlayController forceCollapseDrawerNow];
         if (completion) completion(YES);
         return;
     }
