@@ -38,6 +38,7 @@ static CGFloat gScreenScale = 1.0;
 static BOOL gScaleHooksInstalled = NO;
 static BOOL gIsApplyingWindowScale = NO;
 static BOOL gIsMultitaskHostMode = NO;
+static BOOL gIsHostHomeMode = NO; // bead on LC home page, no guest open (owner 2026-12-25)
 static BOOL gMultitaskHooksInstalled = NO;
 
 // 多任务界面形态：优先读取共享配置 switcherForm（可在插件设置面板内随时切换），
@@ -89,7 +90,8 @@ static id _Nullable LCGnoixBridge(void) {
 static BOOL LCIsLiveContainerHostProcess(void) {
     if (LCIsMultitaskExtensionProcess()) return NO;
     NSString *bundlePath = [NSBundle mainBundle].bundlePath ?: @"";
-    if ([bundlePath containsString:@"/Documents/Applications/"]) {
+    if ([bundlePath containsString:@"/Documents/Applications/"] ||
+        [bundlePath containsString:@"/LiveContainer/Applications/"]) {
         return NO;
     }
     if (LCGnoixBridge() != nil ||
@@ -4647,15 +4649,25 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
     // 门禁 1：绝不在多任务子进程扩展 (.appex) 中运行
     if (LCIsMultitaskExtensionProcess()) return;
 
-    // 门禁 2：必须在沙盒客态运行环境下，或宿主多任务模式接管下
-    if (![self isContainerGuestRunning] && !gIsMultitaskHostMode) return;
+    // 门禁 2：沙盒客态 / 宿主多任务 / 宿主主页（主页也要出微珠）
+    if (![self isContainerGuestRunning] && !gIsMultitaskHostMode) {
+        NSString *bp = [NSBundle mainBundle].bundlePath ?: @"";
+        NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"";
+        BOOL isHost = NSClassFromString(@"LCSharedUtils") != nil &&
+            ![bp containsString:@"/Documents/Applications/"] &&
+            ![bp containsString:@"/LiveContainer/Applications/"] &&
+            ([bid hasPrefix:@"com.kdt.livecontainer"] ||
+             [bp.lastPathComponent.lowercaseString containsString:@"livecontainer"]);
+        if (!isHost) return;
+        gIsHostHomeMode = YES;
+    }
 
     // 门禁 3：遵循用户单任务快捷切换开关设置 (默认开启)
     id enabledVal = [[NSUserDefaults standardUserDefaults] objectForKey:@"GnoixContainer_SingleTaskQuickSwitcher"];
     if (enabledVal && ![enabledVal boolValue]) return;
 
     // 仅在单任务模式下安装旋转/窗口缩放 Hook（多任务宿主模式绝不干涉 LC 自身窗口与方向）
-    if (!gIsMultitaskHostMode) {
+    if (!gIsMultitaskHostMode && !gIsHostHomeMode) {
         NSString *runningFolder = [self currentGuestFolderName];
         gForceAutoRotateEnabled = LCLoadForceAutoRotateForFolder(runningFolder);
         LCInstallOrientationHooksIfNeeded();
@@ -4807,14 +4819,34 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
     NSString *docs = [self realHostDocumentsDirectory];
     if (!docs.length) return @[];
 
-    NSString *appsDir = [docs stringByAppendingPathComponent:@"Applications"];
+    // Private apps live in Documents/Applications; shared apps live
+    // in <AppGroup>/LiveContainer/Applications. Scanning only the
+    // private folder made shared apps invisible in the switcher
+    // (owner report 2026-12-25). Scan both, private first so a
+    // same-folder private copy wins the dedupe below.
+    NSMutableArray<NSString *> *appsDirs = [NSMutableArray array];
+    NSString *privateDir = [docs stringByAppendingPathComponent:@"Applications"];
+    [appsDirs addObject:privateDir];
+    Class sharedUtils = NSClassFromString(@"LCSharedUtils");
+    if (sharedUtils && [sharedUtils respondsToSelector:NSSelectorFromString(@"appGroupPath")]) {
+        id grpPath = ((id (*)(id, SEL))objc_msgSend)(sharedUtils, NSSelectorFromString(@"appGroupPath"));
+        NSString *grp = [grpPath isKindOfClass:[NSURL class]] ? [(NSURL *)grpPath path]
+                      : ([grpPath isKindOfClass:[NSString class]] ? grpPath : nil);
+        if (grp.length) {
+            NSString *sharedDir = [[grp stringByAppendingPathComponent:@"LiveContainer"]
+                                      stringByAppendingPathComponent:@"Applications"];
+            if (![appsDirs containsObject:sharedDir]) [appsDirs addObject:sharedDir];
+        }
+    }
+
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:appsDir error:nil];
-    if (!items.count) return @[];
-
     NSMutableArray<LCSwitcherAppInfo *> *results = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenFolders = [NSMutableSet set];
 
+    for (NSString *appsDir in appsDirs) {
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:appsDir error:nil];
     for (NSString *item in items) {
+        if ([seenFolders containsObject:item]) continue;
         NSString *fullPath = [appsDir stringByAppendingPathComponent:item];
         BOOL isDir = NO;
         if (![fm fileExistsAtPath:fullPath isDirectory:&isDir] || !isDir) {
@@ -4835,6 +4867,10 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         NSString *bundleId = plist[@"CFBundleIdentifier"] ?: @"";
         NSString *version = plist[@"CFBundleShortVersionString"] ?: @"";
         NSString *dataUUID = lcInfo[@"LCDataUUID"] ?: @"";
+        if (!dataUUID.length) {
+            for (id c in ([lcInfo[@"LCContainers"] isKindOfClass:[NSArray class]] ? lcInfo[@"LCContainers"] : @[]))
+                if ([c isKindOfClass:[NSDictionary class]] && [c[@"folderName"] length]) { dataUUID = c[@"folderName"]; break; }
+        }
         BOOL isJIT = [lcInfo[@"isJITNeeded"] boolValue] || [lcInfo[@"isJITEnabled"] boolValue];
 
         UIImage *icon = [self extractAppIconFromAppPath:fullPath plist:plist];
@@ -4848,6 +4884,8 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
                                                                          icon:icon
                                                                  isJITEnabled:isJIT];
         [results addObject:info];
+        [seenFolders addObject:item];
+    }
     }
 
     [results sortUsingComparator:^NSComparisonResult(LCSwitcherAppInfo *obj1, LCSwitcherAppInfo *obj2) {
@@ -5097,6 +5135,72 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleRigid];
     [feedback impactOccurred];
 
+    if (gIsHostHomeMode && ![self isContainerGuestRunning]) {
+        // From LC home: launch via LCSharedUtils URL route, never
+        // terminate this process (it IS LiveContainer).
+        NSString *uuid = app.dataUUID ?: @"";
+        // Apps never opened from LC have no container yet; LC then
+        // fails "Container not found!" (owner screenshot 2026-12-25).
+        // Create the default container like LCAppModel.runApp does.
+        if (app.appPath.length) {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSString *plistPath = [app.appPath stringByAppendingPathComponent:@"LCAppInfo.plist"];
+            NSMutableDictionary *lc = [NSMutableDictionary dictionaryWithContentsOfFile:plistPath];
+            if (![lc isKindOfClass:[NSMutableDictionary class]]) lc = [NSMutableDictionary dictionary];
+            if (!uuid.length) uuid = lc[@"LCDataUUID"] ?: @"";
+            if (!uuid.length) {
+                for (id c in ([lc[@"LCContainers"] isKindOfClass:[NSArray class]] ? lc[@"LCContainers"] : @[]))
+                    if ([c isKindOfClass:[NSDictionary class]] && [c[@"folderName"] length]) { uuid = c[@"folderName"]; break; }
+            }
+            if (!uuid.length) {
+                uuid = [NSUUID UUID].UUIDString;
+                lc[@"LCDataUUID"] = uuid;
+                lc[@"LCContainers"] = @[@{@"folderName": uuid, @"name": uuid}];
+                NSData *data = [NSPropertyListSerialization dataWithPropertyList:lc
+                    format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+                [data writeToFile:plistPath atomically:YES];
+            }
+            NSString *base = app.appPath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+            NSString *dataDir = [[base stringByAppendingPathComponent:@"Data/Application"]
+                                    stringByAppendingPathComponent:uuid];
+            [fm createDirectoryAtPath:dataDir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *infoPath = [dataDir stringByAppendingPathComponent:@"LCContainerInfo.plist"];
+            if (![fm fileExistsAtPath:infoPath]) {
+                NSDictionary *info = @{@"appIdentifier": app.bundleId ?: @"",
+                                       @"name": uuid, @"keychainGroupId": @0,
+                                       @"isolateAppGroup": @NO,
+                                       @"spoofIdentifierForVendor": @NO};
+                NSData *idata = [NSPropertyListSerialization dataWithPropertyList:info
+                    format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+                [idata writeToFile:infoPath atomically:YES];
+            }
+        }
+        [self syncLaunchSelectionToHost:app.folderName dataUUID:uuid
+                              requestID:[NSUUID UUID].UUIDString isJIT:app.isJITEnabled];
+        Class utils = NSClassFromString(@"LCSharedUtils");
+        SEL launch = NSSelectorFromString(@"launchToGuestAppWithURL:");
+        NSString *scheme = @"livecontainer";
+        if ([NSUserDefaults respondsToSelector:NSSelectorFromString(@"lcAppUrlScheme")]) {
+            NSString *v = [NSUserDefaults performSelector:NSSelectorFromString(@"lcAppUrlScheme")];
+            if ([v isKindOfClass:[NSString class]] && v.length) scheme = v;
+        }
+        NSURLComponents *url = [NSURLComponents new];
+        url.scheme = scheme;
+        url.host = @"livecontainer-launch";
+        NSMutableArray *items = [NSMutableArray arrayWithObject:
+            [NSURLQueryItem queryItemWithName:@"bundle-name" value:app.folderName ?: @""]];
+        if (uuid.length)
+            [items addObject:[NSURLQueryItem queryItemWithName:@"container-folder-name" value:uuid]];
+        url.queryItems = items;
+        LCSwitcher *mgr = [self sharedManager];
+        if (mgr.overlayController.isDrawerOpen)
+            [mgr.overlayController setDrawerOpen:NO animated:NO];
+        if (utils && [utils respondsToSelector:launch] && url.URL)
+            ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(utils, launch, url.URL);
+        if (completion) completion(YES);
+        return;
+    }
+
     if (gIsMultitaskHostMode) {
         id gnoix = LCGnoixBridge();
         if (gnoix) {
@@ -5112,7 +5216,7 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
             NSFileManager *fm = [NSFileManager defaultManager];
             NSString *appsDir = docs.length ? [docs stringByAppendingPathComponent:@"Applications"] : @"";
             NSString *resolvedFolder = app.folderName ?: @"";
-            NSString *appPath = appsDir.length ? [appsDir stringByAppendingPathComponent:resolvedFolder] : @"";
+            NSString *appPath = (app.appPath.length && [fm fileExistsAtPath:app.appPath]) ? app.appPath : (appsDir.length ? [appsDir stringByAppendingPathComponent:resolvedFolder] : @"");
             if (appPath.length && ![fm fileExistsAtPath:appPath] && [fm fileExistsAtPath:[appPath stringByAppendingString:@".app"]]) {
                 appPath = [appPath stringByAppendingString:@".app"];
                 resolvedFolder = [resolvedFolder stringByAppendingString:@".app"];
@@ -5219,7 +5323,7 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
         NSString *docs = [self realHostDocumentsDirectory];
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *appsDir = docs.length ? [docs stringByAppendingPathComponent:@"Applications"] : @"";
-        NSString *appPath = appsDir.length ? [appsDir stringByAppendingPathComponent:app.folderName] : @"";
+        NSString *appPath = (app.appPath.length && [fm fileExistsAtPath:app.appPath]) ? app.appPath : (appsDir.length ? [appsDir stringByAppendingPathComponent:app.folderName] : @"");
         NSString *resolvedFolder = app.folderName;
 
         if (appPath.length && ![fm fileExistsAtPath:appPath] && [fm fileExistsAtPath:[appPath stringByAppendingString:@".app"]]) {
@@ -5267,6 +5371,13 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
 
 + (void)presentTransitionAndReturnHomeWithCompletion:(nullable void (^)(BOOL finished))completion {
     [self setupIfNeeded];
+    if (gIsHostHomeMode && ![self isContainerGuestRunning]) {
+        LCSwitcher *mgr = [self sharedManager];
+        if (mgr.overlayController.isDrawerOpen)
+            [mgr.overlayController setDrawerOpen:NO animated:YES];
+        if (completion) completion(YES);
+        return;
+    }
 
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
     [feedback impactOccurred];
@@ -5778,7 +5889,8 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
     }
 
     // Bundle 路径特征
-    if ([[NSBundle mainBundle].bundlePath containsString:@"/Documents/Applications/"]) {
+    if ([[NSBundle mainBundle].bundlePath containsString:@"/Documents/Applications/"] ||
+        [[NSBundle mainBundle].bundlePath containsString:@"/LiveContainer/Applications/"]) {
         return YES;
     }
 
@@ -6338,8 +6450,58 @@ static void LCDesktopShortcutInstallOpenURLHook(void) {
 
 // MARK: - 动态库构造器入口 (自动监听生命周期 + dlopen 延迟注入立即挂载)
 
+
+// Shared apps load tweaks from <AppGroup>/LiveContainer/Tweaks, not
+// the private Documents/Tweaks. A switcher installed only in the
+// private folder never loads inside shared apps, so the bead does
+// not come out there (owner report 2026-12-25). Copy this very
+// file (already signed by LC on import; byte copy keeps the
+// signature) into the shared tweaks folder, once per process.
+static void LCSyncSelfToSharedTweaks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // Synchronous on purpose: owner wants no waiting before
+        // opening a shared app; copying ~400KB takes milliseconds.
+        {
+            @try {
+                Class sharedUtils = NSClassFromString(@"LCSharedUtils");
+                if (!sharedUtils || ![sharedUtils respondsToSelector:NSSelectorFromString(@"appGroupPath")]) return;
+                id grpPath = ((id (*)(id, SEL))objc_msgSend)(sharedUtils, NSSelectorFromString(@"appGroupPath"));
+                NSString *grp = [grpPath isKindOfClass:[NSURL class]] ? [(NSURL *)grpPath path]
+                              : ([grpPath isKindOfClass:[NSString class]] ? grpPath : nil);
+                if (!grp.length) return;
+                NSString *tweaks = [[grp stringByAppendingPathComponent:@"LiveContainer"]
+                                       stringByAppendingPathComponent:@"Tweaks"];
+                NSFileManager *fm = [NSFileManager defaultManager];
+                [fm createDirectoryAtPath:tweaks withIntermediateDirectories:YES attributes:nil error:nil];
+                Dl_info info;
+                NSString *selfPath = nil;
+                if (dladdr((void *)LCSyncSelfToSharedTweaks, &info) && info.dli_fname)
+                    selfPath = [NSString stringWithUTF8String:info.dli_fname];
+                NSString *dest = [tweaks stringByAppendingPathComponent:@"LCSwitcher.dylib"];
+                if (!selfPath.length ||
+                    [selfPath.stringByStandardizingPath isEqualToString:dest.stringByStandardizingPath]) return;
+                NSData *mine = [NSData dataWithContentsOfFile:selfPath];
+                NSData *theirs = [NSData dataWithContentsOfFile:dest];
+                if (mine.length && ![mine isEqualToData:theirs]) {
+                    BOOL ok = [mine writeToFile:dest atomically:YES];
+                    NSLog(@"[LCSwitcher] shared tweaks sync %@", ok ? @"ok" : @"FAILED");
+                }
+                for (NSString *name in [fm contentsOfDirectoryAtPath:tweaks error:nil]) {
+                    NSString *lower = name.lowercaseString;
+                    if ([lower hasPrefix:@"lcswitcher"] && [lower hasSuffix:@".dylib"] &&
+                        ![name isEqualToString:@"LCSwitcher.dylib"]) {
+                        [fm removeItemAtPath:[tweaks stringByAppendingPathComponent:name] error:nil];
+                    }
+                }
+            } @catch (__unused NSException *e) {}
+        }
+    });
+}
+
 __attribute__((constructor)) static void LCSwitcherInit(void) {
     @autoreleasepool {
+        LCSyncSelfToSharedTweaks();
         LCDesktopShortcutInstallOpenURLHook();
         dispatch_async(dispatch_get_main_queue(), ^{
             LCInstallMultitaskSidebarReplacementHooksIfNeeded();
