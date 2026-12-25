@@ -1,41 +1,27 @@
-name: Build LCSwitcher
-
+name: build
 on:
   push:
-    branches: [ main ]
-    tags: [ 'v*' ]
-  pull_request:
+    branches: [main]
+    paths: [LCSwitcher.m, LCSwitcher.h, .github/workflows/build.yml]
   workflow_dispatch:
-
 jobs:
   build:
-    runs-on: macos-15
-    permissions:
-      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Build LCSwitcher (.dylib / .deb / .zip)
+      - uses: actions/checkout@v4
+      - name: Build LCSwitcher
         run: |
-          chmod +x build.sh
-          ./build.sh
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -fobjc-arc -O2 -dynamiclib -fvisibility=hidden -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -framework AVKit -framework AVFoundation -install_name @loader_path/LCSwitcher.dylib LCSwitcher.m -o LCSwitcher.dylib
+          codesign -f -s - LCSwitcher.dylib
+          codesign --verify LCSwitcher.dylib
+          shasum -a 256 LCSwitcher.dylib
+      - uses: actions/upload-artifact@v4
         with:
-          name: LCSwitcher-artifacts
-          path: |
-            LCSwitcher.dylib
-            LCSwitcher.plist
-            LCSwitcher_*.deb
-            LCSwitcher.zip
-
-      - name: Create GitHub Release (on tag)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            LCSwitcher.dylib
-            LCSwitcher_*.deb
-            LCSwitcher.zip
+          name: LCSwitcher-${{ matrix.os }}
+          path: LCSwitcher.dylib
